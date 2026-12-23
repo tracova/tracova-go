@@ -1,0 +1,339 @@
+package tracova
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Categories, as the server names them.
+const (
+	catError   = "error"
+	catSession = "session"
+)
+
+const (
+	sessionInterval = time.Minute
+	// maxAge is how long an envelope is retried while the server is away.
+	maxAge = time.Hour
+	// maxHeldRetry: a refusal with a longer Retry-After (a spent quota) drops
+	// the envelope instead of holding up the queue.
+	maxHeldRetry = time.Minute
+)
+
+type envelope struct {
+	category, eventID, itemType string
+	payload                     []byte
+	queued                      time.Time
+}
+
+type discardKey struct{ reason, category string }
+
+type transport struct {
+	dsn      dsn
+	http     *http.Client
+	log      *log.Logger
+	sessions *sessions
+	queue    chan envelope
+	flushes  chan chan struct{}
+	wake     chan struct{} // ends a retry's wait early
+	ctx      context.Context
+	stop     context.CancelFunc
+	done     chan struct{}
+	backoff  func(attempt int) time.Duration
+
+	mu        sync.Mutex
+	held      map[string]time.Time // category → when it may be sent again
+	discarded map[discardKey]int64
+}
+
+func newTransport(d dsn, o Options, s *sessions, l *log.Logger) *transport {
+	ctx, cancel := context.WithCancel(context.Background())
+	t := &transport{dsn: d, http: o.HTTPClient, log: l, sessions: s, queue: make(chan envelope, o.QueueSize),
+		flushes: make(chan chan struct{}), wake: make(chan struct{}, 1), ctx: ctx, stop: cancel,
+		done: make(chan struct{}), backoff: exponential, held: map[string]time.Time{}, discarded: map[discardKey]int64{}}
+	if t.http == nil {
+		t.http = defaultHTTPClient()
+	}
+	go t.run()
+	return t
+}
+
+// exponential: 1 s, 2 s, 4 s … 30 s, with jitter so that many processes do
+// not come back at the same moment.
+func exponential(attempt int) time.Duration {
+	d := 30 * time.Second
+	if attempt < 5 {
+		d = time.Second << attempt
+	}
+	return d/2 + rand.N(d/2)
+}
+
+func (t *transport) enqueue(e envelope) bool {
+	if t.ctx.Err() != nil {
+		return false
+	}
+	e.queued = time.Now()
+	select {
+	case t.queue <- e:
+		return true
+	default:
+		t.discard("queue_overflow", e.category, 1)
+		return false
+	}
+}
+
+func (t *transport) discard(reason, category string, n int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.discarded[discardKey{reason, category}] += n
+}
+
+func (t *transport) run() {
+	defer close(t.done)
+	tick := time.NewTicker(sessionInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-t.ctx.Done():
+			return
+		case e := <-t.queue:
+			t.deliver(e)
+		case <-tick.C:
+			t.sendSessions()
+		case ack := <-t.flushes:
+			for n := len(t.queue); n > 0; n-- {
+				t.deliver(<-t.queue)
+			}
+			t.sendSessions()
+			t.sendReport()
+			close(ack)
+		}
+	}
+}
+
+func (t *transport) flush(timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+	ack := make(chan struct{})
+	select {
+	case t.flushes <- ack:
+	case <-t.done:
+		return false
+	case <-timer.C:
+		return false
+	}
+	select {
+	case <-ack:
+		return true
+	case <-t.done:
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (t *transport) close(timeout time.Duration) bool {
+	ok := t.flush(timeout)
+	t.stop()
+	<-t.done
+	return ok
+}
+
+func (t *transport) sendSessions() {
+	for _, p := range t.sessions.take() {
+		t.deliver(envelope{category: catSession, itemType: "sessions", payload: p, queued: time.Now()})
+	}
+}
+
+// sendReport sends the counts of dropped items when no envelope carried them.
+func (t *transport) sendReport() {
+	t.mu.Lock()
+	n := len(t.discarded)
+	t.mu.Unlock()
+	if n > 0 {
+		t.post(envelope{})
+	}
+}
+
+// deliver sends e, retrying while the server is unreachable or asks to wait.
+func (t *transport) deliver(e envelope) {
+	for attempt := 0; ; attempt++ {
+		if t.isHeld(e.category) {
+			t.discard("ratelimit_backoff", e.category, 1)
+			return
+		}
+		wait, reason := t.post(e)
+		if reason == "" {
+			return
+		}
+		if wait < 0 || time.Since(e.queued) > maxAge {
+			t.discard(reason, e.category, 1)
+			return
+		}
+		if wait == 0 {
+			wait = t.backoff(attempt)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-t.wake:
+		case <-t.ctx.Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+	}
+}
+
+const giveUp = time.Duration(-1)
+
+// post makes one attempt. reason is empty when the server took it;
+// otherwise wait is how long until the next attempt (0 = back off).
+func (t *transport) post(e envelope) (wait time.Duration, reason string) {
+	report := t.takeDiscarded()
+	body, err := encode(e, report)
+	if err != nil {
+		t.log.Printf("encode: %v", err)
+		return giveUp, "internal_error"
+	}
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, t.dsn.base+"/envelope", bytes.NewReader(body))
+	if err != nil {
+		return giveUp, "internal_error"
+	}
+	req.Header.Set("Content-Type", "application/x-tracova-envelope")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("X-Tracova-Auth", "key="+t.dsn.key+", sdk="+sdkName+"/"+Version)
+	resp, err := t.http.Do(req)
+	if err != nil {
+		t.restore(report)
+		t.log.Printf("send: %v", err)
+		return 0, "network_error"
+	}
+	defer resp.Body.Close()
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode/100 == 2 {
+		t.holdLimited(resp.Header.Get("X-Tracova-Rate-Limits"))
+		return 0, ""
+	}
+	t.restore(report)
+	t.log.Printf("server answered %d: %s", resp.StatusCode, answer)
+	retry := retryAfter(resp.Header.Get("Retry-After"))
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		if retry > maxHeldRetry {
+			t.hold(e.category, retry)
+			return giveUp, "ratelimit_backoff"
+		}
+		return retry, "ratelimit_backoff"
+	case resp.StatusCode >= 500:
+		return min(retry, maxHeldRetry), "network_error"
+	}
+	return giveUp, "send_error"
+}
+
+func (t *transport) takeDiscarded() map[discardKey]int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := t.discarded
+	t.discarded = map[discardKey]int64{}
+	return d
+}
+
+func (t *transport) restore(d map[discardKey]int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, n := range d {
+		t.discarded[k] += n
+	}
+}
+
+func (t *transport) hold(category string, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.held[category] = time.Now().Add(d)
+}
+
+func (t *transport) isHeld(category string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return time.Now().Before(t.held[category])
+}
+
+// holdLimited reads "<retry_after>:<category>:<reason>, …".
+func (t *transport) holdLimited(h string) {
+	for _, part := range strings.Split(h, ",") {
+		f := strings.Split(strings.TrimSpace(part), ":")
+		if len(f) < 2 {
+			continue
+		}
+		if d := retryAfter(f[0]); d > 0 {
+			t.hold(f[1], d)
+		}
+	}
+}
+
+func retryAfter(v string) time.Duration {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// encode writes the gzipped envelope: a header line, then a header and a
+// payload line per item.
+func encode(e envelope, report map[discardKey]int64) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	enc := json.NewEncoder(zw) // ends every value with a newline
+	now := time.Now().UTC()
+	head := map[string]any{"sent_at": now, "sdk": map[string]string{"name": sdkName, "version": Version}}
+	if e.eventID != "" {
+		head["event_id"] = e.eventID
+	}
+	if err := enc.Encode(head); err != nil {
+		return nil, err
+	}
+	if e.itemType != "" {
+		if err := enc.Encode(map[string]any{"type": e.itemType, "length": len(e.payload)}); err != nil {
+			return nil, err
+		}
+		_, _ = zw.Write(e.payload)
+		_, _ = zw.Write([]byte{'\n'})
+	}
+	if len(report) > 0 {
+		type count struct {
+			Reason   string `json:"reason"`
+			Category string `json:"category"`
+			Quantity int64  `json:"quantity"`
+		}
+		counts := make([]count, 0, len(report))
+		for k, n := range report {
+			counts = append(counts, count{k.reason, k.category, n})
+		}
+		if err := enc.Encode(map[string]string{"type": "client_report"}); err != nil {
+			return nil, err
+		}
+		if err := enc.Encode(map[string]any{"timestamp": now, "discarded_events": counts}); err != nil {
+			return nil, err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
