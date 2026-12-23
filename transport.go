@@ -19,6 +19,8 @@ import (
 const (
 	catError   = "error"
 	catSession = "session"
+	catTrace   = "trace"
+	catLog     = "log"
 )
 
 const (
@@ -32,8 +34,16 @@ const (
 
 type envelope struct {
 	category, eventID, itemType string
-	payload                     []byte
+	payloads                    [][]byte // one item each
+	count                       int64    // what it counts as when dropped, if not its items
 	queued                      time.Time
+}
+
+func (e envelope) size() int64 {
+	if e.count > 0 {
+		return e.count
+	}
+	return int64(len(e.payloads))
 }
 
 type discardKey struct{ reason, category string }
@@ -43,6 +53,10 @@ type transport struct {
 	http     *http.Client
 	log      *log.Logger
 	sessions *sessions
+	traces   *batch
+	logs     *batch
+	logAttrs map[string]string // the same for every line
+	kick     chan struct{}     // a batch is full
 	queue    chan envelope
 	flushes  chan chan struct{}
 	wake     chan struct{} // ends a retry's wait early
@@ -61,6 +75,11 @@ func newTransport(d dsn, o Options, s *sessions, l *log.Logger) *transport {
 	t := &transport{dsn: d, http: o.HTTPClient, log: l, sessions: s, queue: make(chan envelope, o.QueueSize),
 		flushes: make(chan chan struct{}), wake: make(chan struct{}, 1), ctx: ctx, stop: cancel,
 		done: make(chan struct{}), backoff: exponential, held: map[string]time.Time{}, discarded: map[discardKey]int64{}}
+	t.kick = make(chan struct{}, 1)
+	t.traces = &batch{category: catTrace, maxItems: 90, target: 2 << 20, kick: t.kick, discard: t.discard}
+	// The server cuts a log item over 512 KiB or 1000 lines into several.
+	t.logs = &batch{category: catLog, maxItems: 500, target: 400 << 10, kick: t.kick, discard: t.discard}
+	t.logAttrs = map[string]string{"service": o.Service, "release": o.Release, "environment": o.Environment}
 	if t.http == nil {
 		t.http = defaultHTTPClient()
 	}
@@ -102,6 +121,8 @@ func (t *transport) run() {
 	defer close(t.done)
 	tick := time.NewTicker(sessionInterval)
 	defer tick.Stop()
+	often := time.NewTicker(batchInterval)
+	defer often.Stop()
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -110,10 +131,15 @@ func (t *transport) run() {
 			t.deliver(e)
 		case <-tick.C:
 			t.sendSessions()
+		case <-often.C:
+			t.sendBatches()
+		case <-t.kick:
+			t.sendBatches()
 		case ack := <-t.flushes:
 			for n := len(t.queue); n > 0; n-- {
 				t.deliver(<-t.queue)
 			}
+			t.sendBatches()
 			t.sendSessions()
 			t.sendReport()
 			close(ack)
@@ -155,7 +181,7 @@ func (t *transport) close(timeout time.Duration) bool {
 
 func (t *transport) sendSessions() {
 	for _, p := range t.sessions.take() {
-		t.deliver(envelope{category: catSession, itemType: "sessions", payload: p, queued: time.Now()})
+		t.deliver(envelope{category: catSession, itemType: "sessions", payloads: [][]byte{p}, queued: time.Now()})
 	}
 }
 
@@ -173,7 +199,7 @@ func (t *transport) sendReport() {
 func (t *transport) deliver(e envelope) {
 	for attempt := 0; ; attempt++ {
 		if t.isHeld(e.category) {
-			t.discard("ratelimit_backoff", e.category, 1)
+			t.discard("ratelimit_backoff", e.category, e.size())
 			return
 		}
 		wait, reason := t.post(e)
@@ -181,7 +207,7 @@ func (t *transport) deliver(e envelope) {
 			return
 		}
 		if wait < 0 || time.Since(e.queued) > maxAge {
-			t.discard(reason, e.category, 1)
+			t.discard(reason, e.category, e.size())
 			return
 		}
 		if wait == 0 {
@@ -216,7 +242,7 @@ func (t *transport) post(e envelope) (wait time.Duration, reason string) {
 	}
 	req.Header.Set("Content-Type", "application/x-tracova-envelope")
 	req.Header.Set("Content-Encoding", "gzip")
-	req.Header.Set("X-Tracova-Auth", "key="+t.dsn.key+", sdk="+sdkName+"/"+Version)
+	req.Header.Set("X-Tracova-Auth", t.auth())
 	resp, err := t.http.Do(req)
 	if err != nil {
 		t.restore(report)
@@ -244,6 +270,8 @@ func (t *transport) post(e envelope) (wait time.Duration, reason string) {
 	}
 	return giveUp, "send_error"
 }
+
+func (t *transport) auth() string { return "key=" + t.dsn.key + ", sdk=" + sdkName + "/" + Version }
 
 func (t *transport) takeDiscarded() map[discardKey]int64 {
 	t.mu.Lock()
@@ -308,11 +336,11 @@ func encode(e envelope, report map[discardKey]int64) ([]byte, error) {
 	if err := enc.Encode(head); err != nil {
 		return nil, err
 	}
-	if e.itemType != "" {
-		if err := enc.Encode(map[string]any{"type": e.itemType, "length": len(e.payload)}); err != nil {
+	for _, p := range e.payloads {
+		if err := enc.Encode(map[string]any{"type": e.itemType, "length": len(p)}); err != nil {
 			return nil, err
 		}
-		_, _ = zw.Write(e.payload)
+		_, _ = zw.Write(p)
 		_, _ = zw.Write([]byte{'\n'})
 	}
 	if len(report) > 0 {

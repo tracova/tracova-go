@@ -2,8 +2,6 @@ package tracova
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +24,7 @@ type Client struct {
 	transport *transport // nil when disabled
 	sessions  *sessions
 	log       *log.Logger
+	remote    remote
 }
 
 var current atomic.Pointer[Client]
@@ -164,6 +163,9 @@ func (c *Client) capture(ctx context.Context, e *Event) (id string) {
 	e.Contexts["runtime"] = map[string]any{"name": "go", "version": runtime.Version(),
 		"goroutines": runtime.NumGoroutine(), "num_cpu": runtime.NumCPU()}
 	e.Contexts["os"] = map[string]any{"name": runtime.GOOS, "arch": runtime.GOARCH}
+	if tr := traceContext(ctx); tr != nil {
+		e.Contexts["trace"] = tr
+	}
 	// Before sampling: the scope also learns that this request had an error.
 	scopeOf(ctx).apply(e)
 	if r := c.opts.SampleRate; r != nil && mrand.Float64() >= *r {
@@ -180,7 +182,10 @@ func (c *Client) capture(ctx context.Context, e *Event) (id string) {
 	body, err := json.Marshal(e)
 	if err == nil && len(body) > maxEventBytes {
 		c.log.Printf("event of %d bytes: sent without breadcrumbs and contexts", len(body))
-		e.Breadcrumbs, e.Contexts = nil, nil
+		trace, traced := e.Contexts["trace"]
+		if e.Breadcrumbs, e.Contexts = nil, nil; traced {
+			e.Contexts = map[string]any{"trace": trace}
+		}
 		body, err = json.Marshal(e)
 	}
 	if err != nil || len(body) > maxEventBytes {
@@ -188,16 +193,10 @@ func (c *Client) capture(ctx context.Context, e *Event) (id string) {
 		c.transport.discard("too_large", catError, 1)
 		return ""
 	}
-	if !c.transport.enqueue(envelope{category: catError, eventID: e.EventID, itemType: "event", payload: body}) {
+	if !c.transport.enqueue(envelope{category: catError, eventID: e.EventID, itemType: "event", payloads: [][]byte{body}}) {
 		return ""
 	}
 	return e.EventID
-}
-
-func newID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
 }
 
 func defaultHTTPClient() *http.Client { return &http.Client{Timeout: 15 * time.Second} }

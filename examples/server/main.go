@@ -1,7 +1,7 @@
 // A small server that shows every way to report. Run it with a project's DSN:
 //
 //	TRACOVA_DSN=http://<key>@localhost:8000/<project_id> go run ./examples/server
-//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log ; curl localhost:8099/health
+//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log ; curl localhost:8099/ok ; curl localhost:8099/health
 package main
 
 import (
@@ -23,13 +23,26 @@ var errStock = errors.New("out of stock")
 
 func reserve(id string) error { return fmt.Errorf("reserve %s: %w", id, errStock) }
 
+// allowBrowser lets the React example call this server; a trace header from
+// another origin must be allowed by name.
+func allowBrowser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "http://localhost:8098")
+		w.Header().Set("Access-Control-Allow-Headers", "traceparent")
+		if r.Method == http.MethodOptions {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	if err := tracova.Init(tracova.Options{Release: "example@1.0.0", Environment: "development", Debug: true}); err != nil {
 		log.Fatal(err)
 	}
 	defer tracova.Close(3 * time.Second)
 	defer tracova.Recover(context.Background())
-	slog.SetDefault(slog.New(tracova.NewSlogHandler(slog.NewTextHandler(os.Stdout, nil), nil)))
+	slog.SetDefault(slog.New(tracova.NewSlogHandler(slog.NewTextHandler(os.Stdout, nil), &tracova.SlogOptions{SendLevel: slog.LevelInfo})))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /error", func(w http.ResponseWriter, r *http.Request) {
@@ -46,12 +59,24 @@ func main() {
 	mux.HandleFunc("GET /log", func(_ http.ResponseWriter, r *http.Request) {
 		slog.ErrorContext(r.Context(), "payment refused", "err", errors.New("card declined"), "order", 7)
 	})
-	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	client := &http.Client{Transport: tracova.Transport(nil), Timeout: 5 * time.Second}
+	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, r *http.Request) {
+		ctx, span := tracova.StartSpan(r.Context(), "db", "SELECT stock WHERE sku = ?")
+		span.SetData("db.system", "postgresql")
+		time.Sleep(30 * time.Millisecond) // stands for a query
+		span.End()
+		slog.InfoContext(ctx, "stock read", "sku", "A-1")
+		req, _ := http.NewRequestWithContext(ctx, "GET", "http://localhost:8099/health", nil)
+		if resp, err := client.Do(req); err == nil {
+			resp.Body.Close()
+		}
+		fmt.Fprintln(w, "ok")
+	})
 	mux.Handle("GET /health", tracova.HealthHandler(map[string]tracova.Check{
 		"stock": func(context.Context) error { return nil }, // e.g. db.PingContext
 	}))
 
-	srv := &http.Server{Addr: "localhost:8099", Handler: tracova.Middleware(mux), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: "localhost:8099", Handler: allowBrowser(tracova.Middleware(mux)), ReadHeaderTimeout: 5 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()

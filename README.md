@@ -1,6 +1,6 @@
 # tracova-go
 
-Errors, panics, logs, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
+Errors, panics, traces, logs, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
 
 ## Set up
 
@@ -48,7 +48,31 @@ Pass `c.Request.Context()` to the tracova functions. Errors added with `c.Error`
 slog.SetDefault(slog.New(tracova.NewSlogHandler(slog.NewJSONHandler(os.Stdout, nil), nil)))
 ```
 
-Your logs still go where they went. Error records also become events; info and warning records become breadcrumbs of the next event. Use `slog.ErrorContext(ctx, …)` so that they carry the request's user and breadcrumbs. Tracova does not store ordinary log lines yet.
+Your logs still go where they went. Error records also become events; info and warning records become breadcrumbs of the next event. Use `slog.ErrorContext(ctx, …)` so that they carry the request's user, trace and breadcrumbs.
+
+To search all lines in Tracova's log explorer, say from which level. It is off by default: lines count towards your plan, and may hold what should not leave the server.
+
+```go
+tracova.NewSlogHandler(next, &tracova.SlogOptions{SendLevel: slog.LevelInfo})
+```
+
+## Traces
+
+`Middleware` records a transaction for every sampled request and continues the trace of the browser or service that called. Add what happens inside:
+
+```go
+ctx, span := tracova.StartSpan(ctx, "db", "SELECT * FROM orders WHERE id = ?") // no values: they may be personal
+defer span.End()
+
+client := &http.Client{Transport: tracova.Transport(nil)} // times requests and sends the trace on
+req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+```
+
+- `span.SetError(err)` marks a failure without reporting it; `span.SetData("rows", n)` adds a searchable value.
+- Outside a request, `StartSpan` starts a transaction of its own: use it for jobs.
+- Transactions are named after the route (`GET /orders/{id}`), known for `http.ServeMux` patterns and Gin. With another router call `tracova.SetRoute`.
+- **How many are recorded** is the project's setting in Tracova (10% unless changed), read once traces start; `TracesSampleRate` overrides it. A trace that began elsewhere keeps its caller's decision. Errors are linked to their trace either way.
+- Health checks served by `HealthHandler` are left out.
 
 ## Context
 
@@ -89,7 +113,7 @@ The ping address is a secret: anyone who has it can keep the heartbeat alive. Th
 
 ## Good to know
 
-- **It never blocks.** Up to 100 envelopes (`QueueSize`) wait in memory; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
+- **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions and log lines, sent every 5 seconds; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
 - **Release health** counts each request as healthy, errored (an error was reported, or status 5xx) or crashed (a panic), once a minute. It needs a release: `Release`, `$TRACOVA_RELEASE`, or the revision `go build` records.
 - **Privacy.** Values under keys such as `password`, `token`, `authorization` and `cookie` are replaced before sending; add more with `ScrubKeys`. Request bodies are never read. Error messages are sent as they are. `BeforeSend` can change or drop any event.
 - **Sampling.** `SampleRate` is applied here, then the project's own rate on the server.
@@ -100,6 +124,7 @@ The ping address is a secret: anyone who has it can keep the heartbeat alive. Th
 | `TRACOVA_DSN` | `DSN` |
 | `TRACOVA_ENVIRONMENT` | `Environment` (`production`) |
 | `TRACOVA_RELEASE` | `Release` |
+| `TRACOVA_SERVICE` | `Service` in the log explorer (the program's name) |
 | `TRACOVA_HEARTBEAT_URL` | `NewHeartbeat` |
 
 ## Development

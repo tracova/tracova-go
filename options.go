@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 )
@@ -26,6 +27,9 @@ type Options struct {
 	// Release defaults to $TRACOVA_RELEASE, then the VCS revision that
 	// `go build` recorded. Release health needs one.
 	Release string
+	// Service names this program in the log explorer. It defaults to
+	// $TRACOVA_SERVICE, then the name of the program file.
+	Service string
 	// Dist tells apart builds of one release.
 	Dist string
 	// ServerName defaults to the host name.
@@ -33,6 +37,10 @@ type Options struct {
 	// SampleRate is the share of events to send, 0 to 1; nil means 1. The
 	// project's own sample rate is applied by the server on top of it.
 	SampleRate *float64
+	// TracesSampleRate is the share of traces started here to record, 0 to 1;
+	// nil means the project's setting in Tracova. A trace that another
+	// service started keeps that service's decision; 0 turns tracing off.
+	TracesSampleRate *float64
 	// BeforeSend may change an event, or return nil to drop it. It runs on
 	// the goroutine that captured the event. Secrets are filtered after it.
 	BeforeSend func(*Event) *Event
@@ -84,11 +92,15 @@ func (o Options) withDefaults() (Options, error) {
 	o.DSN = first(o.DSN, os.Getenv("TRACOVA_DSN"))
 	o.Environment = first(o.Environment, os.Getenv("TRACOVA_ENVIRONMENT"), "production")
 	o.Release = first(o.Release, os.Getenv("TRACOVA_RELEASE"), vcsRevision())
+	o.Service = first(o.Service, os.Getenv("TRACOVA_SERVICE"), filepath.Base(os.Args[0]))
 	if o.ServerName == "" {
 		o.ServerName, _ = os.Hostname()
 	}
 	if o.SampleRate != nil && !(*o.SampleRate >= 0 && *o.SampleRate <= 1) {
 		return o, fmt.Errorf("tracova: SampleRate %v is not between 0 and 1", *o.SampleRate)
+	}
+	if r := o.TracesSampleRate; r != nil && !(*r >= 0 && *r <= 1) {
+		return o, fmt.Errorf("tracova: TracesSampleRate %v is not between 0 and 1", *r)
 	}
 	if o.QueueSize <= 0 {
 		o.QueueSize = 100

@@ -9,7 +9,8 @@ import (
 )
 
 // Middleware gives every request its own scope, reports panics (and lets
-// them go on, so the server behaves as before) and counts release health.
+// them go on, so the server behaves as before), counts release health and
+// records a transaction, continuing the caller's trace.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r, done := StartRequest(r)
@@ -29,11 +30,14 @@ func Middleware(next http.Handler) http.Handler {
 // the request with its own scope, and a function to call from a deferred one
 // with the response status and the recovered panic, if any.
 func StartRequest(r *http.Request) (*http.Request, func(status int, recovered any)) {
-	r = r.WithContext(WithScope(r.Context()))
-	s := scopeOf(r.Context())
+	c := current.Load()
+	// A span of an outer middleware must not become this request's parent.
+	ctx := context.WithValue(WithScope(r.Context()), spanKey{}, (*Span)(nil))
+	ctx, span := c.startTransaction(ctx, "http.server", "", r.Header.Get("Traceparent"))
+	r = r.WithContext(ctx)
+	s := scopeOf(ctx)
 	s.request = r
 	return r, func(status int, recovered any) {
-		c := current.Load()
 		if !c.enabled() {
 			return
 		}
@@ -46,13 +50,38 @@ func StartRequest(r *http.Request) (*http.Request, func(status int, recovered an
 		if s.user != nil {
 			user = s.user.ID
 		}
+		route := s.name()
 		uncounted := s.uncounted && !crashed
 		s.mu.Unlock()
 		if uncounted {
+			span.tx.drop()
 			return
 		}
+		finishRequest(span, r, route, status, crashed)
 		c.sessions.add(user, errored, crashed)
 	}
+}
+
+// finishRequest ends the request's transaction. Without a known route its
+// name says so: the address itself would give every id a name of its own.
+func finishRequest(span *Span, r *http.Request, route string, status int, crashed bool) {
+	if route == "" {
+		route = r.Method + " (unknown route)"
+	}
+	span.rename(route)
+	switch {
+	case crashed:
+		status = http.StatusInternalServerError
+	case status == 0:
+		status = http.StatusOK
+	}
+	// As in OpenTelemetry, a 4xx is the client's failure, not this server's.
+	if status >= 500 {
+		span.SetStatus(StatusError)
+	}
+	span.SetData("http.request.method", r.Method)
+	span.SetData("http.response.status_code", status)
+	span.End()
 }
 
 // SetRoute names the route being served, e.g. "/users/{id}". Middleware sets

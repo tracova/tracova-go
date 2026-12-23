@@ -29,6 +29,8 @@ type fakeIngest struct {
 	mu       sync.Mutex
 	items    []item
 	requests int
+	configs  int
+	config   string // answer of the settings endpoint
 	answer   func(n int, w http.ResponseWriter) bool
 }
 
@@ -37,6 +39,11 @@ func newIngest(t *testing.T) *fakeIngest {
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.URL.Path == "/api/v1/ingest/p1/config" {
+			f.configs++
+			fmt.Fprint(w, f.config)
+			return
+		}
 		f.requests++
 		if r.URL.Path != "/api/v1/ingest/p1/envelope" || !strings.HasPrefix(r.Header.Get("X-Tracova-Auth"), "key=k1, sdk=tracova.go/") {
 			t.Errorf("request %s with auth %q", r.URL.Path, r.Header.Get("X-Tracova-Auth"))

@@ -1,4 +1,4 @@
-// Package tracova reports errors, panics, logs and release health of a Go
+// Package tracova reports errors, panics, traces, logs and release health of a Go
 // application to Tracova. It depends on the standard library only.
 //
 //	err := tracova.Init(tracova.Options{DSN: os.Getenv("TRACOVA_DSN"), Release: "1.4.0"})
