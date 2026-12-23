@@ -356,13 +356,15 @@ func TestServerAwayNeverBlocks(t *testing.T) {
 	if Flush(20 * time.Millisecond) {
 		t.Error("flush cannot succeed")
 	}
+	// Counts travel with each attempt and come back when it fails, so they
+	// are complete only once the transport has stopped.
+	c.Close(10 * time.Millisecond)
 	c.transport.mu.Lock()
 	n := c.transport.discarded[discardKey{"queue_overflow", catError}]
 	c.transport.mu.Unlock()
 	if n < 90 {
 		t.Errorf("%d overflows", n)
 	}
-	c.Close(10 * time.Millisecond)
 }
 
 func TestSamplingBeforeSendAndSize(t *testing.T) {

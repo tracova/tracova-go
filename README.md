@@ -1,6 +1,6 @@
 # tracova-go
 
-Errors, panics, logs and release health of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
+Errors, panics, logs, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
 
 ## Set up
 
@@ -63,6 +63,30 @@ tracova.AddBreadcrumb(ctx, tracova.Breadcrumb{Category: "cart", Message: "item a
 
 For a background job, start with `ctx = tracova.WithScope(ctx)`. **In every goroutine, `defer tracova.Recover(ctx)`**: Go offers no way to catch a panic from outside its goroutine. `Recover` reports it and panics again.
 
+## Uptime
+
+**Is the service up?** Tracova has to ask from outside, so serve a health address and create an HTTP monitor for it:
+
+```go
+mux.Handle("GET /health", tracova.HealthHandler(map[string]tracova.Check{"db": db.PingContext}))
+```
+
+It answers 200, or 503 when a check fails or takes longer than 5 seconds. The answer names the checks but not their errors; log those in the check. One result serves all callers for a second, and the requests do not count for release health.
+
+**Did the job run?** Create a heartbeat monitor and put its ping address in `TRACOVA_HEARTBEAT_URL` (or pass it to `NewHeartbeat`):
+
+```go
+beat, err := tracova.NewHeartbeat("")
+if err != nil {
+	log.Print(err)
+}
+err = beat.Do(ctx, backup)      // a scheduled job: pings when backup returns nil
+go beat.Every(ctx, time.Minute) // a worker: the process is alive
+err = beat.Ping(ctx)            // from a worker's own loop: it makes progress
+```
+
+The ping address is a secret: anyone who has it can keep the heartbeat alive. The SDK never prints it. Without an address nothing is sent.
+
 ## Good to know
 
 - **It never blocks.** Up to 100 envelopes (`QueueSize`) wait in memory; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
@@ -76,6 +100,7 @@ For a background job, start with `ctx = tracova.WithScope(ctx)`. **In every goro
 | `TRACOVA_DSN` | `DSN` |
 | `TRACOVA_ENVIRONMENT` | `Environment` (`production`) |
 | `TRACOVA_RELEASE` | `Release` |
+| `TRACOVA_HEARTBEAT_URL` | `NewHeartbeat` |
 
 ## Development
 

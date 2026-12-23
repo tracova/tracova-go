@@ -46,7 +46,11 @@ func StartRequest(r *http.Request) (*http.Request, func(status int, recovered an
 		if s.user != nil {
 			user = s.user.ID
 		}
+		uncounted := s.uncounted && !crashed
 		s.mu.Unlock()
+		if uncounted {
+			return
+		}
 		c.sessions.add(user, errored, crashed)
 	}
 }

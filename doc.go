@@ -7,4 +7,7 @@
 // Capturing never blocks: events wait in a bounded queue that a background
 // goroutine sends. Without a DSN every function does nothing, so the same
 // code runs in development.
+//
+// For uptime, HealthHandler answers Tracova's HTTP checks and Heartbeat reports
+// that scheduled jobs and workers run.
 package tracova

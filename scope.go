@@ -22,6 +22,7 @@ type scope struct {
 	request     *http.Request
 	transaction string
 	errored     bool
+	uncounted   bool  // a health check: no session unless it crashes
 	last        error // the last reported error, so a log line does not repeat it
 }
 

@@ -1,7 +1,7 @@
 // A small server that shows every way to report. Run it with a project's DSN:
 //
 //	TRACOVA_DSN=http://<key>@localhost:8000/<project_id> go run ./examples/server
-//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log
+//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log ; curl localhost:8099/health
 package main
 
 import (
@@ -47,6 +47,9 @@ func main() {
 		slog.ErrorContext(r.Context(), "payment refused", "err", errors.New("card declined"), "order", 7)
 	})
 	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
+	mux.Handle("GET /health", tracova.HealthHandler(map[string]tracova.Check{
+		"stock": func(context.Context) error { return nil }, // e.g. db.PingContext
+	}))
 
 	srv := &http.Server{Addr: "localhost:8099", Handler: tracova.Middleware(mux), ReadHeaderTimeout: 5 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
