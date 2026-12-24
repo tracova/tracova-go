@@ -1,6 +1,6 @@
 # tracova-go
 
-Errors, panics, traces, logs, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
+Errors, panics, traces, logs, metrics, CPU profiles, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
 
 ## Set up
 
@@ -74,6 +74,37 @@ req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 - **How many are recorded** is the project's setting in Tracova (10% unless changed), read once traces start; `TracesSampleRate` overrides it. A trace that began elsewhere keeps its caller's decision. Errors are linked to their trace either way.
 - Health checks served by `HealthHandler` are left out.
 
+### Database queries
+
+`tracovasql.Open` is `sql.Open` with a span for every query of a request or job. It works with any `database/sql` driver, and with GORM and sqlx on top of it:
+
+```go
+import tracovasql "github.com/tracova/tracova-go/sql"
+
+db, err := tracovasql.Open("pgx", os.Getenv("DATABASE_URL"))
+rows, err := db.QueryContext(ctx, "SELECT * FROM orders WHERE id = $1", id) // ctx of the request
+```
+
+Arguments are never read, and text and numbers inside a query are replaced by `?`. The time is that until the first rows are there, not that of reading them. In `sql.Conn.Raw`, the driver's own connection is behind `Raw()`: `c.(interface{ Raw() driver.Conn }).Raw()`.
+
+## Metrics
+
+```go
+tracova.Count("orders.placed", 1, slog.String("payment.method", "card"))
+tracova.Gauge("queue.length", float64(len(queue)), "")
+tracova.Distribution("order.total", 59.90, "EUR")
+tracova.Timing("report.duration", time.Since(start))
+```
+
+They are added up here and sent once a minute, so measuring is cheap at any rate. Each combination of attribute values is a series and costs one data point a minute: **never use ids or addresses as values**. Over 2,000 series a minute are dropped and counted. `RuntimeMetrics: true` adds goroutines, memory and garbage collection.
+
+## CPU profiles
+
+- **All the time:** `ProfileEvery: 10 * time.Minute` records 10 seconds of the whole process each time.
+- **One piece of work**, linked to its trace: `tracova.Profile(ctx, func(ctx context.Context) { buildReport(ctx) })`.
+
+Go profiles the whole process and only once at a time. So a profile also shows what other goroutines did meanwhile, and none is recorded while `net/http/pprof` records one.
+
 ## Context
 
 Everything set on a request's `ctx` belongs to that request only.
@@ -84,6 +115,8 @@ tracova.SetTag(ctx, "plan", "pro")
 tracova.SetContext(ctx, "order", map[string]any{"id": 7})
 tracova.AddBreadcrumb(ctx, tracova.Breadcrumb{Category: "cart", Message: "item added"})
 ```
+
+A file helps with errors about data: `tracova.Attach(ctx, tracova.Attachment{Name: "import.csv", Data: head})` sends it with the later events of `ctx`, up to 640 KiB. Secret keys are filtered in JSON only.
 
 For a background job, start with `ctx = tracova.WithScope(ctx)`. **In every goroutine, `defer tracova.Recover(ctx)`**: Go offers no way to catch a panic from outside its goroutine. `Recover` reports it and panics again.
 
@@ -113,9 +146,9 @@ The ping address is a secret: anyone who has it can keep the heartbeat alive. Th
 
 ## Good to know
 
-- **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions and log lines, sent every 5 seconds; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
+- **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions and log lines, sent every 5 seconds, and a minute of metrics; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
 - **Release health** counts each request as healthy, errored (an error was reported, or status 5xx) or crashed (a panic), once a minute. It needs a release: `Release`, `$TRACOVA_RELEASE`, or the revision `go build` records.
-- **Privacy.** Values under keys such as `password`, `token`, `authorization` and `cookie` are replaced before sending; add more with `ScrubKeys`. Request bodies are never read. Error messages are sent as they are. `BeforeSend` can change or drop any event.
+- **Privacy.** Values under keys such as `password`, `token`, `authorization` and `cookie` are replaced before sending; add more with `ScrubKeys`. Request bodies and query arguments are never read. Error messages are sent as they are. `BeforeSend` can change or drop any event.
 - **Sampling.** `SampleRate` is applied here, then the project's own rate on the server.
 - **Problems?** `Options{Debug: true}` prints what the SDK does to standard error.
 

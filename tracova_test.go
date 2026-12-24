@@ -19,8 +19,10 @@ import (
 )
 
 type item struct {
-	Type string
-	Body map[string]any
+	Type   string
+	Header map[string]any
+	Body   map[string]any // nil when the payload is not JSON
+	Raw    []byte
 }
 
 // fakeIngest keeps the items it accepts; answer may refuse a request first.
@@ -45,7 +47,8 @@ func newIngest(t *testing.T) *fakeIngest {
 			return
 		}
 		f.requests++
-		if r.URL.Path != "/api/v1/ingest/p1/envelope" || !strings.HasPrefix(r.Header.Get("X-Tracova-Auth"), "key=k1, sdk=tracova.go/") {
+		otlp := r.URL.Path == "/api/v1/ingest/otlp/v1/metrics" && r.Header.Get("Content-Type") == "application/json"
+		if (r.URL.Path != "/api/v1/ingest/p1/envelope" && !otlp) || !strings.HasPrefix(r.Header.Get("X-Tracova-Auth"), "key=k1, sdk=tracova.go/") {
 			t.Errorf("request %s with auth %q", r.URL.Path, r.Header.Get("X-Tracova-Auth"))
 		}
 		zr, err := gzip.NewReader(r.Body)
@@ -55,6 +58,14 @@ func newIngest(t *testing.T) *fakeIngest {
 		}
 		body, _ := io.ReadAll(zr)
 		if f.answer != nil && f.answer(f.requests, w) {
+			return
+		}
+		if otlp {
+			it := item{Type: "metrics", Raw: body}
+			if err := json.Unmarshal(body, &it.Body); err != nil {
+				t.Errorf("metrics %q: %v", body, err)
+			}
+			f.items = append(f.items, it)
 			return
 		}
 		f.items = append(f.items, parse(t, body)...)
@@ -88,8 +99,9 @@ func parse(t *testing.T, body []byte) (out []item) {
 		} else {
 			p, _ = br.ReadBytes('\n')
 		}
-		it := item{Type: h.Type}
-		if err := json.Unmarshal(p, &it.Body); err != nil {
+		it := item{Type: h.Type, Raw: p}
+		_ = json.Unmarshal(line, &it.Header)
+		if err := json.Unmarshal(p, &it.Body); err != nil && h.Type != "attachment" && h.Type != "profile" {
 			t.Fatalf("payload %q: %v", p, err)
 		}
 		out = append(out, it)

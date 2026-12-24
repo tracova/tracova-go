@@ -25,6 +25,7 @@ type Client struct {
 	sessions  *sessions
 	log       *log.Logger
 	remote    remote
+	profiling atomic.Bool // the runtime allows one CPU profile at a time
 }
 
 var current atomic.Pointer[Client]
@@ -66,6 +67,9 @@ func NewClient(o Options) (*Client, error) {
 		c.sessions = newSessions(o.Release, o.Environment)
 	}
 	c.transport = newTransport(d, o, c.sessions, c.log)
+	if o.ProfileEvery > 0 {
+		go c.profileRegularly(o.ProfileEvery)
+	}
 	return c, nil
 }
 
@@ -193,7 +197,8 @@ func (c *Client) capture(ctx context.Context, e *Event) (id string) {
 		c.transport.discard("too_large", catError, 1)
 		return ""
 	}
-	if !c.transport.enqueue(envelope{category: catError, eventID: e.EventID, itemType: "event", payloads: [][]byte{body}}) {
+	if !c.transport.enqueue(envelope{category: catError, eventID: e.EventID, itemType: "event", payloads: [][]byte{body},
+		attachments: c.fitting(e.Attachments, len(body))}) {
 		return ""
 	}
 	return e.EventID

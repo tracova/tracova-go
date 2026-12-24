@@ -19,6 +19,7 @@ type scope struct {
 	tags        map[string]string
 	contexts    map[string]any
 	breadcrumbs []Breadcrumb
+	attachments []Attachment
 	request     *http.Request
 	transaction string
 	errored     bool
@@ -50,7 +51,7 @@ func (s *scope) clone() *scope {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &scope{user: s.user, tags: maps.Clone(s.tags), contexts: maps.Clone(s.contexts),
-		breadcrumbs: slices.Clone(s.breadcrumbs), request: s.request, transaction: s.transaction}
+		breadcrumbs: slices.Clone(s.breadcrumbs), attachments: slices.Clone(s.attachments), request: s.request, transaction: s.transaction}
 }
 
 // SetUser says who is affected; without a request scope it applies to the
@@ -121,6 +122,7 @@ func (s *scope) apply(e *Event) {
 		}
 	}
 	e.Breadcrumbs = slices.Clone(s.breadcrumbs)
+	e.Attachments = slices.Clone(s.attachments)
 	if s.request != nil {
 		e.Request = requestInfo(s.request)
 		if e.Transaction == "" {

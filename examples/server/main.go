@@ -1,11 +1,12 @@
 // A small server that shows every way to report. Run it with a project's DSN:
 //
 //	TRACOVA_DSN=http://<key>@localhost:8000/<project_id> go run ./examples/server
-//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log ; curl localhost:8099/ok ; curl localhost:8099/health
+//	curl localhost:8099/error ; curl localhost:8099/panic/7 ; curl localhost:8099/log ; curl localhost:8099/ok ; curl localhost:8099/report ; curl localhost:8099/health
 package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -37,7 +38,8 @@ func allowBrowser(next http.Handler) http.Handler {
 }
 
 func main() {
-	if err := tracova.Init(tracova.Options{Release: "example@1.0.0", Environment: "development", Debug: true}); err != nil {
+	if err := tracova.Init(tracova.Options{Release: "example@1.0.0", Environment: "development", Debug: true,
+		ProfileEvery: 10 * time.Minute, RuntimeMetrics: true}); err != nil {
 		log.Fatal(err)
 	}
 	defer tracova.Close(3 * time.Second)
@@ -71,6 +73,21 @@ func main() {
 			resp.Body.Close()
 		}
 		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("GET /report", func(w http.ResponseWriter, r *http.Request) {
+		ctx, start := r.Context(), time.Now()
+		tracova.Profile(ctx, func(context.Context) {
+			sum := []byte("report")
+			for time.Since(start) < 300*time.Millisecond { // stands for real work
+				h := sha256.Sum256(sum)
+				sum = h[:]
+			}
+		})
+		tracova.Count("reports.built", 1, slog.String("kind", "monthly"))
+		tracova.Timing("report.duration", time.Since(start))
+		tracova.Attach(ctx, tracova.Attachment{Name: "report.csv", Data: []byte("sku,stock\nA-1,0\n")})
+		tracova.CaptureMessage(ctx, tracova.LevelWarning, "the report is empty")
+		fmt.Fprintln(w, "built")
 	})
 	mux.Handle("GET /health", tracova.HealthHandler(map[string]tracova.Check{
 		"stock": func(context.Context) error { return nil }, // e.g. db.PingContext

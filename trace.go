@@ -62,6 +62,10 @@ func spanOf(ctx context.Context) *Span {
 	return s
 }
 
+// SpanFromContext returns the span ctx is in, or nil. Integrations use it to
+// add spans only where there is something to add them to.
+func SpanFromContext(ctx context.Context) *Span { return spanOf(ctx) }
+
 // StartSpan times an operation, e.g. StartSpan(ctx, "db", "SELECT … FROM
 // orders"). Pass the returned context on and defer End. Within a request
 // that Middleware serves, or another span, it is a child of it. Otherwise it

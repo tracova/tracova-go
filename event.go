@@ -39,6 +39,8 @@ type Event struct {
 	Request     *Request          `json:"request,omitempty"`
 	// Fingerprint replaces the server's grouping when set.
 	Fingerprint []string `json:"fingerprint,omitempty"`
+	// Attachments travel beside the event.
+	Attachments []Attachment `json:"-"`
 }
 
 // Exception is one error of a chain; the outermost comes last.

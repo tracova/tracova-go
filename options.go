@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"time"
 )
 
 // Version of the SDK, sent with every envelope.
@@ -54,6 +55,13 @@ type Options struct {
 	QueueSize int
 	// DisableSessions turns release health off.
 	DisableSessions bool
+	// ProfileEvery records 10 seconds of the whole process's CPU use this
+	// often, e.g. every 10 minutes; at least a minute. 0 turns it off. A
+	// profile costs about 1% of CPU while it runs.
+	ProfileEvery time.Duration
+	// RuntimeMetrics sends goroutines, memory and garbage collection every
+	// minute.
+	RuntimeMetrics bool
 	// Debug writes the SDK's own problems to DebugWriter (default stderr).
 	Debug       bool
 	DebugWriter io.Writer
@@ -62,7 +70,7 @@ type Options struct {
 	HTTPClient *http.Client
 }
 
-type dsn struct{ base, key string }
+type dsn struct{ base, otlp, key string }
 
 func parseDSN(raw string) (dsn, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -77,7 +85,8 @@ func parseDSN(raw string) (dsn, error) {
 	if project == "" || strings.Contains(project, "/") {
 		return dsn{}, errors.New("tracova: the DSN has no project id")
 	}
-	return dsn{base: u.Scheme + "://" + u.Host + "/api/v1/ingest/" + url.PathEscape(project), key: u.User.Username()}, nil
+	ingest := u.Scheme + "://" + u.Host + "/api/v1/ingest/"
+	return dsn{base: ingest + url.PathEscape(project), otlp: ingest + "otlp", key: u.User.Username()}, nil
 }
 
 func (o Options) withDefaults() (Options, error) {
@@ -101,6 +110,9 @@ func (o Options) withDefaults() (Options, error) {
 	}
 	if r := o.TracesSampleRate; r != nil && !(*r >= 0 && *r <= 1) {
 		return o, fmt.Errorf("tracova: TracesSampleRate %v is not between 0 and 1", *r)
+	}
+	if o.ProfileEvery != 0 && o.ProfileEvery < time.Minute {
+		return o, fmt.Errorf("tracova: ProfileEvery %v is under a minute", o.ProfileEvery)
 	}
 	if o.QueueSize <= 0 {
 		o.QueueSize = 100

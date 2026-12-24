@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -21,6 +22,8 @@ const (
 	catSession = "session"
 	catTrace   = "trace"
 	catLog     = "log"
+	catMetric  = "metric"
+	catProfile = "profile"
 )
 
 const (
@@ -34,8 +37,10 @@ const (
 
 type envelope struct {
 	category, eventID, itemType string
-	payloads                    [][]byte // one item each
-	count                       int64    // what it counts as when dropped, if not its items
+	payloads                    [][]byte       // one item each
+	header                      map[string]any // more fields of each item's header
+	attachments                 []Attachment   // of the event
+	count                       int64          // what it counts as when dropped, if not its items
 	queued                      time.Time
 }
 
@@ -56,7 +61,8 @@ type transport struct {
 	traces   *batch
 	logs     *batch
 	logAttrs map[string]string // the same for every line
-	kick     chan struct{}     // a batch is full
+	metrics  *meter
+	kick     chan struct{} // a batch is full
 	queue    chan envelope
 	flushes  chan chan struct{}
 	wake     chan struct{} // ends a retry's wait early
@@ -79,6 +85,7 @@ func newTransport(d dsn, o Options, s *sessions, l *log.Logger) *transport {
 	t.traces = &batch{category: catTrace, maxItems: 90, target: 2 << 20, kick: t.kick, discard: t.discard}
 	// The server cuts a log item over 512 KiB or 1000 lines into several.
 	t.logs = &batch{category: catLog, maxItems: 500, target: 400 << 10, kick: t.kick, discard: t.discard}
+	t.metrics = newMeter(o, l)
 	t.logAttrs = map[string]string{"service": o.Service, "release": o.Release, "environment": o.Environment}
 	if t.http == nil {
 		t.http = defaultHTTPClient()
@@ -123,6 +130,8 @@ func (t *transport) run() {
 	defer tick.Stop()
 	often := time.NewTicker(batchInterval)
 	defer often.Stop()
+	measured := time.NewTicker(metricInterval)
+	defer measured.Stop()
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -133,6 +142,8 @@ func (t *transport) run() {
 			t.sendSessions()
 		case <-often.C:
 			t.sendBatches()
+		case <-measured.C:
+			t.sendMetrics()
 		case <-t.kick:
 			t.sendBatches()
 		case ack := <-t.flushes:
@@ -141,6 +152,7 @@ func (t *transport) run() {
 			}
 			t.sendBatches()
 			t.sendSessions()
+			t.sendMetrics()
 			t.sendReport()
 			close(ack)
 		}
@@ -230,17 +242,27 @@ const giveUp = time.Duration(-1)
 // post makes one attempt. reason is empty when the server took it;
 // otherwise wait is how long until the next attempt (0 = back off).
 func (t *transport) post(e envelope) (wait time.Duration, reason string) {
-	report := t.takeDiscarded()
-	body, err := encode(e, report)
+	var report map[discardKey]int64
+	var body []byte
+	var err error
+	url, contentType := t.dsn.base+"/envelope", "application/x-tracova-envelope"
+	if e.category == catMetric {
+		// Metrics go in OpenTelemetry's format, to an address of its own.
+		url, contentType = t.dsn.otlp+"/v1/metrics", "application/json"
+		body, err = zipped(e.payloads[0])
+	} else {
+		report = t.takeDiscarded()
+		body, err = encode(e, report)
+	}
 	if err != nil {
 		t.log.Printf("encode: %v", err)
 		return giveUp, "internal_error"
 	}
-	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, t.dsn.base+"/envelope", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return giveUp, "internal_error"
 	}
-	req.Header.Set("Content-Type", "application/x-tracova-envelope")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("X-Tracova-Auth", t.auth())
 	resp, err := t.http.Do(req)
@@ -336,12 +358,25 @@ func encode(e envelope, report map[discardKey]int64) ([]byte, error) {
 	if err := enc.Encode(head); err != nil {
 		return nil, err
 	}
-	for _, p := range e.payloads {
-		if err := enc.Encode(map[string]any{"type": e.itemType, "length": len(p)}); err != nil {
-			return nil, err
+	item := func(itemType string, more map[string]any, p []byte) error {
+		h := map[string]any{"type": itemType, "length": len(p)}
+		maps.Copy(h, more)
+		if err := enc.Encode(h); err != nil {
+			return err
 		}
 		_, _ = zw.Write(p)
 		_, _ = zw.Write([]byte{'\n'})
+		return nil
+	}
+	for _, p := range e.payloads {
+		if err := item(e.itemType, e.header, p); err != nil {
+			return nil, err
+		}
+	}
+	for _, a := range e.attachments {
+		if err := item("attachment", map[string]any{"filename": a.Name, "content_type": a.ContentType, "attachment_type": "attachment"}, a.Data); err != nil {
+			return nil, err
+		}
 	}
 	if len(report) > 0 {
 		type count struct {
@@ -360,6 +395,16 @@ func encode(e envelope, report map[discardKey]int64) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func zipped(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, _ = zw.Write(b)
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
