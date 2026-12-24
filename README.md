@@ -1,32 +1,155 @@
-# tracova-go
+# Tracova for Go
 
-Errors, panics, traces, logs, metrics, CPU profiles, release health and uptime of Go applications, sent to Tracova. Standard library only; Go 1.23 or newer.
+[![Latest version](https://img.shields.io/github/v/tag/tracova/tracova-go?filter=v*&sort=semver&label=version)](https://github.com/tracova/tracova-go/releases)
+[![Go Reference](https://pkg.go.dev/badge/github.com/tracova/tracova-go.svg)](https://pkg.go.dev/github.com/tracova/tracova-go)
+[![CI](https://github.com/tracova/tracova-go/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tracova/tracova-go/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/github/go-mod/go-version/tracova/tracova-go)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Set up
+The official Go SDK of Tracova. It reports errors, panics, traces, logs, metrics, CPU profiles, release health and uptime of a Go application.
+
+- **No dependencies.** The standard library only; Go 1.23 or newer.
+- **Never in the way.** Capturing does not block. When Tracova is unreachable, your program does not notice.
+- **Careful with data.** Secrets are filtered before anything leaves the process; request bodies and query arguments are never read.
+
+```go
+if err := pay(ctx); err != nil {
+	tracova.CaptureError(ctx, err) // with its stack, chain, user, request and trace
+}
+```
+
+**Contents:** [Install](#install) · [Quick start](#quick-start) · [Tutorial](#tutorial-your-first-error-in-five-minutes) · [Production checklist](#production-checklist) · Guides: [Gin](#gin), [Logs](#logs), [Traces](#traces), [Database](#database-queries), [Metrics](#metrics), [CPU profiles](#cpu-profiles), [Context](#context), [Uptime](#uptime) · [Options](#options) · [Good to know](#good-to-know) · [Troubleshooting](#troubleshooting) · [Versions](#versions)
+
+## Install
 
 ```bash
 go get github.com/tracova/tracova-go
-export TRACOVA_DSN='https://<key>@<host>/<project_id>'   # project settings → keys
+```
+
+| Package | Import | For |
+|---|---|---|
+| `tracova` | `github.com/tracova/tracova-go` | Everything below, and `net/http` |
+| `tracovasql` | `github.com/tracova/tracova-go/sql` | Spans for `database/sql` queries; comes with the first |
+| `tracovagin` | `github.com/tracova/tracova-go/gin` | [Gin](https://gin-gonic.com); a module of its own: `go get github.com/tracova/tracova-go/gin` |
+
+## Quick start
+
+Copy the DSN from your project's settings in Tracova, under **keys**:
+
+```bash
+export TRACOVA_DSN='https://<key>@<host>/<project_id>'
 ```
 
 ```go
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/tracova/tracova-go"
+)
+
 func main() {
-	if err := tracova.Init(tracova.Options{Release: "1.4.0", Environment: "production"}); err != nil {
+	if err := tracova.Init(tracova.Options{Release: "shop@1.4.0", Environment: "production"}); err != nil {
 		log.Print(err) // wrong options: the program runs, nothing is sent
 	}
 	defer tracova.Close(2 * time.Second)
 	defer tracova.Recover(context.Background())
 
-	http.ListenAndServe(":8080", tracova.Middleware(mux))
+	mux := http.NewServeMux()
+	log.Print(http.ListenAndServe(":8080", tracova.Middleware(mux)))
 }
 ```
 
-Then report what you handle yourself:
+`Middleware` reports panics, records traces and counts release health. Report the errors that you handle with `tracova.CaptureError(ctx, err)`. Without a DSN every function does nothing, so the same code runs in development and in tests.
+
+## Tutorial: your first error in five minutes
+
+**1. A new program.**
+
+```bash
+mkdir hello-tracova && cd hello-tracova
+go mod init hello-tracova
+go get github.com/tracova/tracova-go
+```
+
+**2. Save this as `main.go`.** One address fails with an error, the other panics.
 
 ```go
-if err := pay(ctx); err != nil {
-	tracova.CaptureError(ctx, err)
+package main
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/tracova/tracova-go"
+)
+
+var errStock = errors.New("out of stock")
+
+func reserve(sku string) error { return fmt.Errorf("reserve %s: %w", sku, errStock) }
+
+func main() {
+	if err := tracova.Init(tracova.Options{Release: "hello@1.0.0", Environment: "development", Debug: true}); err != nil {
+		log.Fatal(err)
+	}
+	defer tracova.Close(2 * time.Second)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /buy/{sku}", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		tracova.SetUser(ctx, tracova.User{ID: "42"})
+		tracova.SetTag(ctx, "plan", "pro")
+		if err := reserve(r.PathValue("sku")); err != nil {
+			id := tracova.CaptureError(ctx, err)
+			http.Error(w, "Sorry. Reference: "+id, http.StatusConflict)
+		}
+	})
+	mux.HandleFunc("GET /crash", func(http.ResponseWriter, *http.Request) { panic("nobody expected this") })
+
+	log.Print(http.ListenAndServe("localhost:8080", tracova.Middleware(mux)))
 }
+```
+
+**3. Run it** with your project's DSN, and call both from another terminal:
+
+```bash
+TRACOVA_DSN='https://<key>@<host>/<project_id>' go run .
+
+curl localhost:8080/buy/A-1     # Sorry. Reference: 0f8c…
+curl localhost:8080/crash       # the connection closes: that is a panic
+```
+
+**4. Look at the project's issues in Tracova.** There are two. Open "out of stock": you see the whole chain of the error, the line in `reserve`, the request, user `42` and the tag `plan`. Repeat the first `curl`: it is the same issue with two events, not a new one.
+
+**5. Next steps:** [send your logs](#logs), [time your queries](#database-queries), and read the [production checklist](#production-checklist). [`examples/server`](examples/server/main.go) shows every feature in one file.
+
+## Production checklist
+
+- [ ] **`TRACOVA_DSN` comes from the environment**, not from the code: each environment can then have its own project or none.
+- [ ] **`Release` is set** to the version you deploy, e.g. `shop@1.4.0`. Without it there is no release health, and nobody can tell which deploy broke something. Default: the commit that `go build` recorded.
+- [ ] **`Environment` is set** wherever it is not `production`.
+- [ ] **`defer tracova.Close(2 * time.Second)`** in `main`, and a graceful shutdown on `SIGTERM`: what waits in memory is lost otherwise. `os.Exit` and `log.Fatal` skip deferred calls; call `tracova.Flush` before them.
+- [ ] **`defer tracova.Recover(ctx)` in every goroutine you start.** A panic there ends the program, and no middleware sees it.
+- [ ] **Middleware order:** `tracova.Middleware` inside whatever turns panics into answers, so that it sees them first.
+- [ ] **`ScrubKeys`** has the names of your own secret fields. Look at one real event and check what it carries.
+- [ ] **Outgoing traffic** to Tracova's host is allowed over HTTPS.
+- [ ] **`Debug` is off.**
+- [ ] The deploy tells Tracova about itself: [`tracova deploy run`](https://github.com/tracova/tracova-cli#in-a-pipeline).
+
+In Kubernetes or Compose:
+
+```yaml
+env:
+  - { name: TRACOVA_DSN, valueFrom: { secretKeyRef: { name: tracova, key: dsn } } }
+  - { name: TRACOVA_ENVIRONMENT, value: production }
+  - { name: TRACOVA_RELEASE, value: "shop@1.4.0" }
 ```
 
 ## Gin
@@ -144,6 +267,32 @@ err = beat.Ping(ctx)            // from a worker's own loop: it makes progress
 
 The ping address is a secret: anyone who has it can keep the heartbeat alive. The SDK never prints it. Without an address nothing is sent.
 
+## Options
+
+Only the DSN is needed. A field wins over its variable.
+
+| Option | Variable | Default | |
+|---|---|---|---|
+| `DSN` | `TRACOVA_DSN` | | Empty: nothing is sent |
+| `Environment` | `TRACOVA_ENVIRONMENT` | `production` | |
+| `Release` | `TRACOVA_RELEASE` | the commit `go build` recorded | Needed for release health |
+| `Service` | `TRACOVA_SERVICE` | the program's name | Name in the log explorer |
+| `Dist` | | | Tells apart builds of one release |
+| `ServerName` | | the host name | |
+| `SampleRate` | | `1` | Share of events sent; the project's own rate applies after it |
+| `TracesSampleRate` | | the project's | Share of traces recorded; `0` turns tracing off |
+| `BeforeSend` | | | Change an event, or return `nil` to drop it |
+| `ScrubKeys` | | | More key fragments whose values are never sent |
+| `InAppPrefixes` | | the main module | More packages to mark as your own code |
+| `QueueSize` | | `100` | Events that may wait in memory |
+| `DisableSessions` | | `false` | Turns release health off |
+| `ProfileEvery` | | off | Records 10 s of CPU use this often; at least a minute |
+| `RuntimeMetrics` | | `false` | Goroutines, memory and garbage collection |
+| `Debug`, `DebugWriter` | | `false`, standard error | What the SDK does |
+| `HTTPClient` | | 15 s timeout | E.g. for a proxy |
+
+`SampleRate` and `TracesSampleRate` are pointers, because 0 means something: `rate := 0.25; tracova.Options{TracesSampleRate: &rate}`. The heartbeat's address is `TRACOVA_HEARTBEAT_URL`.
+
 ## Good to know
 
 - **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions and log lines, sent every 5 seconds, and a minute of metrics; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
@@ -152,19 +301,38 @@ The ping address is a secret: anyone who has it can keep the heartbeat alive. Th
 - **Sampling.** `SampleRate` is applied here, then the project's own rate on the server.
 - **Problems?** `Options{Debug: true}` prints what the SDK does to standard error.
 
-| Variable | Default for |
+## Troubleshooting
+
+Start with `Options{Debug: true}`: it prints what the SDK does and what the server answers.
+
+| What you see | Usually |
 |---|---|
-| `TRACOVA_DSN` | `DSN` |
-| `TRACOVA_ENVIRONMENT` | `Environment` (`production`) |
-| `TRACOVA_RELEASE` | `Release` |
-| `TRACOVA_SERVICE` | `Service` in the log explorer (the program's name) |
-| `TRACOVA_HEARTBEAT_URL` | `NewHeartbeat` |
+| Nothing arrives, no message | `TRACOVA_DSN` is empty in that process: the SDK is off |
+| `invalid DSN` | Copy it again: `https://<key>@<host>/<project_id>`, with the project's id at the end |
+| Nothing from a short program | It ended before sending: `defer tracova.Close(2 * time.Second)`, and no `os.Exit` |
+| A panic is missing | It was in a goroutine without `defer tracova.Recover(ctx)`, or something inside `Middleware` recovered it |
+| User or tags are missing | They were set on another `ctx`. In a job, start with `ctx = tracova.WithScope(ctx)` |
+| No traces | The project records 10% unless changed; try `TracesSampleRate` 1 in development |
+| Traces do not continue in the next service | The request was made without `tracova.Transport`, or without the `ctx` |
+| No release health | No release is set |
+| `go: … invalid version` or 404 | A proxy of your company: `GOPROXY` must reach `proxy.golang.org` |
 
-## Development
+Still stuck? [Open an issue](https://github.com/tracova/tracova-go/issues/new) with the version, `go version` and the debug output. **Remove the DSN first.**
 
-```bash
-go test -race ./... ./gin/...
-TRACOVA_DSN=… go run ./examples/server
-```
+## Versions
 
-`go.work` is committed on purpose: it joins the two modules, and keeps Go from picking up a workspace in a parent folder. To release, tag `vX.Y.Z`, then set that version in `gin/go.mod` and tag `gin/vX.Y.Z`.
+| `tracova-go` | Go | Gin (`tracova-go/gin`) |
+|---|---|---|
+| 0.1 | 1.23 and newer | 1.10 and newer |
+
+- The version you use: `go list -m github.com/tracova/tracova-go`. It is also `tracova.Version`, and part of every event.
+- Update: `go get -u github.com/tracova/tracova-go`. If you use Gin, update both together.
+- Versions follow [Semantic Versioning](https://semver.org). Below 1.0 a minor version may change the API: read the [changelog](CHANGELOG.md) first.
+
+## Other SDKs
+
+[React and React Native](https://github.com/tracova/tracova-js) · [Command line and CI](https://github.com/tracova/tracova-cli)
+
+## Contributing and licence
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
