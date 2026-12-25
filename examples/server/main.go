@@ -39,7 +39,7 @@ func allowBrowser(next http.Handler) http.Handler {
 
 func main() {
 	if err := tracova.Init(tracova.Options{Release: "example@1.0.0", Environment: "development", Debug: true,
-		ProfileEvery: 10 * time.Minute, RuntimeMetrics: true}); err != nil {
+		ProfileEvery: 10 * time.Minute, RuntimeMetrics: true, ReportBots: true}); err != nil {
 		log.Fatal(err)
 	}
 	defer tracova.Close(3 * time.Second)

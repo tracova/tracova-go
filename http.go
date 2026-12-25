@@ -57,6 +57,12 @@ func StartRequest(r *http.Request) (*http.Request, func(status int, recovered an
 			span.tx.drop()
 			return
 		}
+		if c.opts.ReportBots {
+			if crashed {
+				status = http.StatusInternalServerError
+			}
+			c.reportBot(r, status)
+		}
 		finishRequest(span, r, route, status, crashed)
 		c.sessions.add(user, errored, crashed)
 	}

@@ -14,7 +14,7 @@ import (
 )
 
 // Version of the SDK, sent with every envelope.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const sdkName = "tracova.go"
 
@@ -55,6 +55,11 @@ type Options struct {
 	QueueSize int
 	// DisableSessions turns release health off.
 	DisableSessions bool
+	// ReportBots tells Tracova about requests of bots, by their user agent,
+	// for its Traffic page: crawlers such as GPTBot never run a page's
+	// JavaScript, so only the server sees them. Nothing is said about a
+	// person's request. It needs Middleware, or that of Gin.
+	ReportBots bool
 	// ProfileEvery records 10 seconds of the whole process's CPU use this
 	// often, e.g. every 10 minutes; at least a minute. 0 turns it off. A
 	// profile costs about 1% of CPU while it runs.

@@ -18,7 +18,7 @@ if err := pay(ctx); err != nil {
 }
 ```
 
-**Contents:** [Install](#install) · [Quick start](#quick-start) · [Tutorial](#tutorial-your-first-error-in-five-minutes) · [Production checklist](#production-checklist) · Guides: [Gin](#gin), [Logs](#logs), [Traces](#traces), [Database](#database-queries), [Metrics](#metrics), [CPU profiles](#cpu-profiles), [Context](#context), [Uptime](#uptime) · [Options](#options) · [Good to know](#good-to-know) · [Troubleshooting](#troubleshooting) · [Versions](#versions)
+**Contents:** [Install](#install) · [Quick start](#quick-start) · [Tutorial](#tutorial-your-first-error-in-five-minutes) · [Production checklist](#production-checklist) · Guides: [Gin](#gin), [Logs](#logs), [Traces](#traces), [Database](#database-queries), [Metrics](#metrics), [CPU profiles](#cpu-profiles), [Context](#context), [Uptime](#uptime), [Bots](#bots) · [Options](#options) · [Good to know](#good-to-know) · [Troubleshooting](#troubleshooting) · [Versions](#versions)
 
 ## Install
 
@@ -267,6 +267,19 @@ err = beat.Ping(ctx)            // from a worker's own loop: it makes progress
 
 The ping address is a secret: anyone who has it can keep the heartbeat alive. The SDK never prints it. Without an address nothing is sent.
 
+## Bots
+
+Crawlers such as GPTBot, ClaudeBot and AhrefsBot never run a page's JavaScript, so `@tracova/react` cannot see them. If your Go server answers the pages, it can:
+
+```go
+tracova.Init(tracova.Options{ReportBots: true})
+http.ListenAndServe(":8080", tracova.Middleware(mux)) // or tracovagin.Middleware()
+```
+
+They appear in Tracova under Traffic, with the pages they asked for and what they were answered. The middleware looks at the `User-Agent` and sends that name, the host, the path without ids, the method and the status. A person's request is never reported.
+
+Left out are files such as scripts and images, Tracova's health handler, and programs that are mostly your own: health checks of Kubernetes and AWS, and HTTP clients of Go and Node. A name is a claim: anybody can call themselves Googlebot, so do not give access because of it.
+
 ## Options
 
 Only the DSN is needed. A field wins over its variable.
@@ -286,6 +299,7 @@ Only the DSN is needed. A field wins over its variable.
 | `InAppPrefixes` | | the main module | More packages to mark as your own code |
 | `QueueSize` | | `100` | Events that may wait in memory |
 | `DisableSessions` | | `false` | Turns release health off |
+| `ReportBots` | | `false` | The middleware reports the requests of [bots](#bots) |
 | `ProfileEvery` | | off | Records 10 s of CPU use this often; at least a minute |
 | `RuntimeMetrics` | | `false` | Goroutines, memory and garbage collection |
 | `Debug`, `DebugWriter` | | `false`, standard error | What the SDK does |
@@ -295,7 +309,7 @@ Only the DSN is needed. A field wins over its variable.
 
 ## Good to know
 
-- **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions and log lines, sent every 5 seconds, and a minute of metrics; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
+- **It never blocks.** Up to 100 events (`QueueSize`) wait in memory, and apart from them 8 MiB each of transactions, log lines and bots, sent every 5 seconds, and a minute of metrics; more are dropped and counted. While Tracova is unreachable they are retried for up to an hour. They do not survive a restart.
 - **Release health** counts each request as healthy, errored (an error was reported, or status 5xx) or crashed (a panic), once a minute. It needs a release: `Release`, `$TRACOVA_RELEASE`, or the revision `go build` records.
 - **Privacy.** Values under keys such as `password`, `token`, `authorization` and `cookie` are replaced before sending; add more with `ScrubKeys`. Request bodies and query arguments are never read. Error messages are sent as they are. `BeforeSend` can change or drop any event.
 - **Sampling.** `SampleRate` is applied here, then the project's own rate on the server.
@@ -323,7 +337,7 @@ Still stuck? [Open an issue](https://github.com/tracova/tracova-go/issues/new) w
 
 | `tracova-go` | Go | Gin (`tracova-go/gin`) |
 |---|---|---|
-| 0.1 | 1.23 and newer | 1.10 and newer |
+| 0.1, 0.2 | 1.23 and newer | 1.10 and newer |
 
 - The version you use: `go list -m github.com/tracova/tracova-go`. It is also `tracova.Version`, and part of every event.
 - Update: `go get -u github.com/tracova/tracova-go`. If you use Gin, update both together.

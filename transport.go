@@ -24,6 +24,7 @@ const (
 	catLog     = "log"
 	catMetric  = "metric"
 	catProfile = "profile"
+	catBot     = "bot"
 )
 
 const (
@@ -60,6 +61,7 @@ type transport struct {
 	sessions *sessions
 	traces   *batch
 	logs     *batch
+	bots     *batch
 	logAttrs map[string]string // the same for every line
 	metrics  *meter
 	kick     chan struct{} // a batch is full
@@ -85,6 +87,7 @@ func newTransport(d dsn, o Options, s *sessions, l *log.Logger) *transport {
 	t.traces = &batch{category: catTrace, maxItems: 90, target: 2 << 20, kick: t.kick, discard: t.discard}
 	// The server cuts a log item over 512 KiB or 1000 lines into several.
 	t.logs = &batch{category: catLog, maxItems: 500, target: 400 << 10, kick: t.kick, discard: t.discard}
+	t.bots = &batch{category: catBot, maxItems: 90, target: 200 << 10, kick: t.kick, discard: t.discard}
 	t.metrics = newMeter(o, l)
 	t.logAttrs = map[string]string{"service": o.Service, "release": o.Release, "environment": o.Environment}
 	if t.http == nil {

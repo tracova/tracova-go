@@ -65,6 +65,9 @@ func (b *batch) take() [][]byte {
 
 // sendBatches sends everything collected.
 func (t *transport) sendBatches() {
+	for p := t.bots.take(); p != nil; p = t.bots.take() {
+		t.deliver(envelope{category: catBot, itemType: "bot_request", payloads: p, queued: time.Now()})
+	}
 	for p := t.traces.take(); p != nil; p = t.traces.take() {
 		t.deliver(envelope{category: catTrace, itemType: "transaction", payloads: p, queued: time.Now()})
 	}

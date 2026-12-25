@@ -4,7 +4,7 @@ go 1.23
 
 require (
 	github.com/gin-gonic/gin v1.10.1
-	github.com/tracova/tracova-go v0.1.0
+	github.com/tracova/tracova-go v0.2.0
 )
 
 require (

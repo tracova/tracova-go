@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Below 1.0, a minor version may change the API; it is then listed under **Changed**.
 
+## 0.2.0 (not released)
+
+- `ReportBots`: the middleware (also Gin's) reports the requests of bots such as GPTBot for Tracova's Traffic page. Off by default; a person's request is never reported
+
 ## 0.1.0 (2026-12-24)
 
 The first version.
